@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 # send_email.py — 純報表郵件（無圖片）
-# - 嚴格以 REPORT_DATE（或 manifest/effective_date.txt）為準
+# - 僅允許已驗證的台北當日快照寄送
 # - 讀取 reports/change_table_{REPORT_DATE}.csv
 # - 表格依「權重Δ%」由大到小排序
-# - 固定列出「首次新增持股」與「關鍵賣出」，若無則顯示「無」
+# - 固定列出「較基期新增持股」與「關鍵賣出」，若無則顯示「無」
 # - 新增欄位：買賣超股數 = 今日股數 - 昨日股數（若檔案內已帶此欄仍會覆蓋為此計算）
-# - 主送 SMTP（Gmail），失敗則自動改用 SendGrid API
+# - 單一寄送管道；回應不明不自動重送
 
 import os
-import glob
 import smtplib
 import ssl
 from pathlib import Path
@@ -18,32 +17,10 @@ from email.mime.text import MIMEText
 import pandas as pd
 
 
+from html import escape
+from report_guard import COST_NOTICE, check_change, fingerprint, paths_for, today_taipei
+
 # -------------------- 共用：日期/檔案 --------------------
-def get_report_date() -> str:
-    """優先讀 manifest/effective_date.txt，其次讀環境變數 REPORT_DATE。"""
-    m = Path("manifest/effective_date.txt")
-    if m.exists():
-        d = m.read_text(encoding="utf-8").strip()
-        if d:
-            return d
-    d = (os.getenv("REPORT_DATE") or "").strip()
-    if len(d) == 8 and d.isdigit():
-        return f"{d[:4]}-{d[4:6]}-{d[6:]}"
-    return d
-
-
-def find_prev_snapshot(report_date: str) -> str:
-    """回傳 data_snapshots 中 < report_date 的最後一筆日期（YYYY-MM-DD）。找不到回傳空字串。"""
-    snaps = sorted(glob.glob("data_snapshots/*.csv"))
-    prev = ""
-    for p in reversed(snaps):
-        name = Path(p).stem
-        if name < report_date:
-            prev = name
-            break
-    return prev
-
-
 def human_int(x) -> str:
     try:
         return f"{int(float(x)):,}"
@@ -59,92 +36,8 @@ def human_float(x, digits=2) -> str:
 
 
 # -------------------- 郵件內容 --------------------
-def _build_cost_basis_section(report_date: str, price_map: dict) -> str:
-    """讀取 data/cost_basis.csv，產出成本追蹤 HTML 段落。找不到檔案則回傳空字串。"""
-    cost_path = Path("data/cost_basis.csv")
-    if not cost_path.exists():
-        return ""
-    try:
-        df = pd.read_csv(cost_path, encoding="utf-8-sig")
-        df.columns = [str(c).replace("﻿", "").strip() for c in df.columns]
-        if "股票代號" not in df.columns or "成本市值" not in df.columns:
-            return ""
-        df["股數"] = pd.to_numeric(df.get("股數", 0), errors="coerce").fillna(0).astype(int)
-        df["成本市值"] = pd.to_numeric(df["成本市值"], errors="coerce").fillna(0.0)
-        # 只顯示仍持有的股票（股數 > 0）
-        df = df[df["股數"] > 0].copy()
-        if df.empty:
-            return ""
-    except Exception:
-        return ""
-
-    rows_html = []
-    total_cost = 0.0
-    total_market = 0.0
-
-    for _, r in df.sort_values("成本市值", ascending=False).iterrows():
-        code = str(r.get("股票代號", ""))
-        name = str(r.get("股票名稱", ""))
-        shares = int(r["股數"])
-        cost_val = float(r["成本市值"])
-        avg_cost = cost_val / shares if shares > 0 else 0.0
-
-        price = price_map.get(code)
-        if price is not None and price > 0:
-            market_val = price * shares
-            pnl = market_val - cost_val
-            roi = pnl / cost_val if cost_val > 0 else 0.0
-            market_str = f"{market_val:,.0f}"
-            pnl_str = f"{pnl:+,.0f}"
-            roi_str = f"{roi:+.2%}"
-            pnl_cls = "pos" if pnl >= 0 else "neg"
-            total_market += market_val
-        else:
-            market_str = "—"
-            pnl_str = "—"
-            roi_str = "—"
-            pnl_cls = ""
-
-        total_cost += cost_val
-        rows_html.append(
-            f"<tr><td>{code}</td><td>{name}</td>"
-            f"<td>{shares:,}</td><td>{avg_cost:.2f}</td>"
-            f"<td>{cost_val:,.0f}</td><td>{market_str}</td>"
-            f"<td class='{pnl_cls}'>{pnl_str}</td>"
-            f"<td class='{pnl_cls}'>{roi_str}</td></tr>"
-        )
-
-    total_pnl = total_market - total_cost if total_market > 0 else None
-    total_pnl_str = f"{total_pnl:+,.0f}" if total_pnl is not None else "—"
-    total_roi_str = f"{total_pnl/total_cost:+.2%}" if (total_pnl is not None and total_cost > 0) else "—"
-    total_market_str = f"{total_market:,.0f}" if total_market > 0 else "—"
-    pnl_cls_total = ("pos" if total_pnl >= 0 else "neg") if total_pnl is not None else ""
-
-    return f"""
-      <div class="sec">💰 成本追蹤（{report_date}）</div>
-      <div style="margin-bottom:6px;font-size:13px;">
-        總投資成本：<b>{total_cost:,.0f}</b> 元
-        今日持倉市值：<b>{total_market_str}</b> 元
-        浮動損益：<b class="{pnl_cls_total}">{total_pnl_str}</b> 元
-        報酬率：<b class="{pnl_cls_total}">{total_roi_str}</b>
-      </div>
-      <table>
-        <thead>
-          <tr>
-            <th>股票代號</th><th>股票名稱</th>
-            <th>持有股數</th><th>平均成本(元)</th>
-            <th>成本市值(元)</th><th>今日市值(元)</th>
-            <th>浮動損益(元)</th><th>報酬率</th>
-          </tr>
-        </thead>
-        <tbody>
-          {''.join(rows_html)}
-        </tbody>
-      </table>
-    """
-
-
 def build_html(report_date: str) -> str:
+    prev_date_checked, unchanged = check_change(Path("."), report_date)
     change_csv = Path("reports") / f"change_table_{report_date}.csv"
     if not change_csv.exists():
         raise SystemExit(f"缺少 {change_csv}，請先執行 build_change_table.py")
@@ -205,7 +98,7 @@ def build_html(report_date: str) -> str:
     df_sorted = df.sort_values("權重Δ%", ascending=False).reset_index(drop=True)
 
     # 找基期日期
-    prev_date = find_prev_snapshot(report_date) or "N/A"
+    prev_date = prev_date_checked # validated against the saved base snapshot
 
     # 摘要資料（前十大權重、最大權重）
     top10_sum = df_sorted["今日權重%"].nlargest(10).sum()
@@ -218,7 +111,7 @@ def build_html(report_date: str) -> str:
     else:
         max_text = "—"
 
-    # 首次新增持股 / 大量減持近出清 / 剃除持股清單
+    # 較基期新增持股 / 大量減持近出清 / 較基期移除持股清單
     first_buys = df_sorted.loc[(df_sorted["昨日股數"] == 0) & (df_sorted["今日股數"] > 0)]
     heavy_trim = df_sorted.loc[(df_sorted["昨日股數"] >= 2001) & (df_sorted["今日股數"] <= 2000)]
     trimmed_positions = df_sorted.loc[(df_sorted["昨日股數"] > 0) & (df_sorted["今日股數"] == 0)]
@@ -228,7 +121,7 @@ def build_html(report_date: str) -> str:
             return "無"
         items = [f"{str(r['股票代號'])} {str(r.get('股票名稱',''))}".strip()
                  for _, r in sub.sort_values("今日權重%", ascending=False).iterrows()]
-        return "、".join(items)
+        return "、".join(escape(str(it)) for it in items)
 
     first_buys_str = list_codes_names(first_buys)
     heavy_trim_str = list_codes_names(heavy_trim)
@@ -236,7 +129,7 @@ def build_html(report_date: str) -> str:
 
     # 欄名顯示（帶日期）
     col_today_w  = f"今日權重%（{report_date}）"
-    col_yestd_w  = f"昨日權重%（{prev_date}）"
+    col_yestd_w  = f"基期權重%（{prev_date}）"
     col_today_sh = f"股數（{report_date}）"
     col_yestd_sh = f"股數（{prev_date}）"
 
@@ -290,34 +183,36 @@ def build_html(report_date: str) -> str:
         cls_sh = "pos" if delta_shares > 0 else "neg" if delta_shares < 0 else ""
         cls_w  = "pos" if dlt > 0 else "neg" if dlt < 0 else ""
         rows.append(
-            f"<tr><td>{code}</td><td>{name}</td><td>{close}</td>"
+            f"<tr><td>{escape(str(code))}</td><td>{escape(str(name))}</td><td>{close}</td>"
             f"<td>{s_t}</td><td>{w_t}</td>"
             f"<td>{s_y}</td><td>{w_y}</td>"
             f"<td class='{cls_sh}'>{delta_shares_s}</td>"
             f"<td class='{cls_w}'>{dlt_s}</td></tr>"
         )
 
-    cost_basis_html = _build_cost_basis_section(report_date, price_map)
+    cost_basis_html = f'<div class="sec">💰 {COST_NOTICE}</div>'
+    unchanged_html = "<div>當日持股無異動，權重變化仍列於下表。</div>" if unchanged else ""
 
     html = f"""
     <html><head>{style}</head><body>
       <div class="title">00981A 今日追蹤摘要（{report_date}）</div>
       <div class="meta">
-        ▶ 前十大權重合計：{top10_sum:.2f}%　▶ 最大權重：{max_text}　▶ 比較基期（昨）：{prev_date}
+        ▶ 前十大權重合計：{top10_sum:.2f}%　▶ 最大權重：{max_text}　▶ 比較基期（上一份有效快照）：{prev_date}
       </div>
 
-      <div class="sec">📌 首次新增持股</div>
+      <div class="sec">📌 較基期新增持股</div>
       <div>{first_buys_str}</div>
 
       <div class="sec">📌 大量減持近出清</div>
       <div>{heavy_trim_str}</div>
 
-      <div class="sec">📌 剃除持股</div>
+      <div class="sec">📌 較基期移除持股</div>
       <div>{trimmed_positions_str}</div>
 
+      {unchanged_html}
       {cost_basis_html}
 
-      <div class="sec">📊 每日持股變化追蹤表（依「權重Δ%」由大到小）</div>
+      <div class="sec">📊 每日持股變化追蹤表（與基期比較，非必然為單日交易量）</div>
       <table>
         <thead>
           <tr>
@@ -388,21 +283,24 @@ def send_with_sendgrid(html: str):
 
 
 def main():
-    report_date = get_report_date()
-    if not report_date:
-        raise SystemExit("REPORT_DATE 未設定")
-
+    import json
+    report_date = os.environ.get("REPORT_DATE")
+    if report_date != today_taipei():
+        raise SystemExit("非台北當日資料，拒絕寄送")
+    root=Path(".")
+    marker=json.loads((root/"manifest"/"verified_snapshot.json").read_text())
+    snap,_=paths_for(root,report_date)
+    if marker.get("date")!=report_date or marker.get("sha256")!=fingerprint(snap):
+        raise SystemExit("快照來源驗證失敗，拒絕寄送")
+    claim=root/"manifest"/"mail_claims"/report_date
+    run=os.environ.get("GITHUB_RUN_ID")
+    if not run or not claim.is_file() or claim.read_text().strip()!=run:
+        raise SystemExit("缺當次流程的寄送保留紀錄，拒絕寄送")
     html = build_html(report_date)
-
-    # 主送 SMTP，失敗即切換 SendGrid
-    try:
+    if os.environ.get("EMAIL_USERNAME") and os.environ.get("EMAIL_PASSWORD"):
         send_with_smtp(html)
-        print("[mail] SMTP sent")
-    except Exception as e:
-        print(f"[mail] SMTP failed → fallback: {e}")
+    else:
         send_with_sendgrid(html)
-        print("[mail] SendGrid sent")
-
 
 if __name__ == "__main__":
     main()

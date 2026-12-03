@@ -1,0 +1,37 @@
+name: Verify 00981A Candidate (no sends)
+on:
+  push:
+    branches: [dot/00981a-verify-20261203]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    env:
+      TZ: Asia/Taipei
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - run: |
+          pip install -r requirements.txt playwright
+          python -m playwright install --with-deps chromium
+          python -m unittest discover -s tests -v
+      - name: Test the real issuer download locally in the runner
+        id: fetch
+        run: python safe_fetch.py
+      - name: Validate today's report without mail credentials or network send
+        if: steps.fetch.outputs.ready == 'true'
+        run: |
+          export REPORT_DATE="$(cat manifest/effective_date.txt)"
+          python build_change_table.py
+          python report_guard.py validate
+          python -c 'import os; from send_email import build_html; h = build_html(os.environ["REPORT_DATE"]); assert "資料待核對" in h and "總投資成本" not in h'
+      - name: If market data is not ready, rerun on a publication date
+        if: steps.fetch.outputs.ready != 'true'
+        run: |
+          echo "No same-day issuer snapshot yet. Live run has not been validated."
+          exit 1

@@ -1,14 +1,11 @@
 name: Daily Fetch
 on:
   workflow_dispatch:
-    inputs:
-      report_date:
-        description: "指定日期 (YYYY-MM-DD 或 YYYYMMDD)，留空則用台北前一工作日"
-        required: false
-        default: ""
   schedule:
-    # UTC 09:10 = 台北 17:10（週一到週五）
     - cron: "10 9 * * 1-5"
+concurrency:
+  group: '00981a-publication-${{ github.ref }}'
+  cancel-in-progress: false
 jobs:
   fetch:
     runs-on: ubuntu-latest
@@ -16,138 +13,35 @@ jobs:
       contents: write
     env:
       TZ: Asia/Taipei
+      HOLDINGS_XLSX_URL: ${{ vars.HOLDINGS_XLSX_URL }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-      - name: Setup Python
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.10"
-      - name: Install dependencies
-        run: |
-          python -m pip install -U pip
-          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
-          pip install -q playwright
+      - run: |
+          pip install -r requirements.txt playwright
           python -m playwright install --with-deps chromium
-      - name: Determine REPORT_DATE (前一工作日作為預設)
-        id: determine_date
-        shell: bash
+      - id: fetch
+        run: python safe_fetch.py
+      - if: steps.fetch.outputs.ready == 'true'
         run: |
-          if [ -n "${{ github.event.inputs.report_date }}" ]; then
-            RAW="${{ github.event.inputs.report_date }}"
-          else
-            DOW=$(date +%u)  # 1=Mon ... 7=Sun
-            if [ "$DOW" -eq 1 ]; then OFF=3; else OFF=1; fi
-            RAW="$(date -d "-${OFF} day" +'%Y-%m-%d')"
-          fi
-          if [[ "$RAW" =~ ^[0-9]{8}$ ]]; then
-            REPORT_DATE="${RAW:0:4}-${RAW:4:2}-${RAW:6:2}"
-          else
-            REPORT_DATE="$(date -d "$RAW" +'%Y-%m-%d')"
-          fi
-          echo "REPORT_DATE=$REPORT_DATE" | tee -a $GITHUB_OUTPUT
-          echo "REPORT_DATE=$REPORT_DATE" >> $GITHUB_ENV
-          echo "[workflow] initial REPORT_DATE=$REPORT_DATE"
-      - name: Fetch latest snapshot (官網)
-        run: python fetch_snapshot.py
-      - name: Override REPORT_DATE with effective date from site
-        shell: bash
-        run: |
-          if [ -f manifest/effective_date.txt ]; then
-            EFFECTIVE_DATE="$(cat manifest/effective_date.txt)"
-            echo "REPORT_DATE=$EFFECTIVE_DATE" | tee -a $GITHUB_ENV
-            echo "[workflow] REPORT_DATE overridden to $EFFECTIVE_DATE"
-          else
-            echo "[workflow] manifest/effective_date.txt not found; keep REPORT_DATE=$REPORT_DATE"
-          fi
-      - name: Convert XLSX -> daily CSV
-        run: python xlsx_to_csv.py
-      # 若你用 export_prices_from_xlsx.py 來補 with_prices，可保留；若用其他腳本請自行替換
-      - name: Export/merge prices into with_prices (optional)
+          echo "REPORT_DATE=$(cat manifest/effective_date.txt)" >> "$GITHUB_ENV"
+      - if: steps.fetch.outputs.ready == 'true'
+        run: python build_prices.py
         continue-on-error: true
+      - if: steps.fetch.outputs.ready == 'true'
         run: |
-          if [ -f export_prices_from_xlsx.py ]; then
-            python export_prices_from_xlsx.py || true
-          elif [ -f build_prices.py ]; then
-            pip install -q yfinance || true
-            python build_prices.py || true
-          else
-            echo "no price script; skip"
-          fi
-      - name: Auto fetch & generate closing prices (TWSE/TPEx優先)
-        run: |
-          pip install -q yfinance || true
-          python build_prices.py || true
-      - name: Update snapshots if changed
-        run: |
-          python - <<'PY'
-          import glob, os
-          from pathlib import Path
-          import pandas as pd
-          date = os.environ["REPORT_DATE"]
-          today = Path("data")/f"{date}.csv"
-          Path("data_snapshots").mkdir(exist_ok=True)
-          if not today.exists():
-              raise SystemExit(f"missing {today}")
-          def load(p):
-              df = pd.read_csv(p, encoding="utf-8-sig")
-              # 標準欄位
-              rename = {}
-              for c in df.columns:
-                  s=str(c)
-                  if any(k in s for k in ["股票代號","證券代號","股票代碼","代號"]): rename[c]="股票代號"
-                  elif any(k in s for k in ["股票名稱","個股名稱","名稱"]): rename[c]="股票名稱"
-                  elif any(k in s for k in ["持股權重","投資比例","比重","權重"]): rename[c]="持股權重"
-                  elif any(k in s for k in ["股數","持有股數"]): rename[c]="股數"
-              if rename: df=df.rename(columns=rename)
-              for col in ["股數","持股權重"]:
-                  if col not in df.columns: df[col]=0
-              # 數字清洗
-              df["股數"]=pd.to_numeric(df["股數"].astype(str).str.replace(",","",regex=False), errors="coerce").fillna(0).astype(int)
-              df["持股權重"]=pd.to_numeric(df["持股權重"].astype(str).str.replace(",","",regex=False).str.replace("%","",regex=False), errors="coerce").fillna(0.0).round(6)
-              df["股票代號"]=df["股票代號"].astype(str).str.extract(r"([1-9]\d{3})", expand=False)
-              df["股票名稱"]=df.get("股票名稱","").astype(str).str.strip()
-              df=df[["股票代號","股票名稱","股數","持股權重"]].dropna(subset=["股票代號"]).sort_values("股票代號").reset_index(drop=True)
-              return df
-          df_today = load(today)
-          snaps = sorted(glob.glob("data_snapshots/*.csv"))
-          same=False
-          if snaps:
-              df_prev = load(snaps[-1]); same = df_today.equals(df_prev)
-          if not same:
-              df_today.to_csv(f"data_snapshots/{date}.csv", index=False, encoding="utf-8-sig")
-              print("[snapshot] saved data_snapshots/", date)
-          else:
-              print("[snapshot] no change; skip")
-          PY
-      - name: Build website data feed
-        run: python scripts/build_site_data.py
-      - name: Build change table + summary
-        run: python build_change_table.py
-      - name: Update cost basis
-        # 直接整合於此，不依賴 push 觸發另一個 workflow（GITHUB_TOKEN 推送不會觸發其他 workflow）
-        run: |
-          CHANGE_TABLE="reports/change_table_${REPORT_DATE}.csv"
-          if [ -f "$CHANGE_TABLE" ]; then
-            python scripts/update_cost_basis.py \
-              --change-table-path "$CHANGE_TABLE" \
-              --cost-basis-path data/cost_basis.csv \
-              --output-path data/cost_basis.csv \
-              --gains-log-path data/realized_gains_log.csv
-            echo "[cost] cost_basis updated for ${REPORT_DATE}"
-          else
-            echo "[cost] change_table not found, skip: $CHANGE_TABLE"
-          fi
-      - name: Generate charts
-        run: python charts.py
-      - name: Commit & push
+          python build_change_table.py
+          python report_guard.py validate
+          python scripts/build_site_data.py
+      - if: steps.fetch.outputs.ready == 'true'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A
-          if git diff --cached --quiet; then
-            echo "nothing to commit"
-          else
-            git commit -m "Daily update: ${REPORT_DATE}"
+          git add archive/ archive_raw/ data/"$REPORT_DATE".csv data_snapshots/"$REPORT_DATE".csv manifest/verified_snapshot.json manifest/effective_date.txt reports/ web/
+          if [ -f "prices/$REPORT_DATE.csv" ]; then git add "prices/$REPORT_DATE.csv"; fi
+          if ! git diff --cached --quiet; then
+            git commit -m "Verified ETF snapshot: $REPORT_DATE"
             git push
           fi
