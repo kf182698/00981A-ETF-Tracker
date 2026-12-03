@@ -57,11 +57,11 @@ class FetchTests(unittest.TestCase):
                 fetch.xlsx_url(x)
 
 class ReportingTests(unittest.TestCase):
-    def fixture(self, root):
+    def fixture(self, root, baseline="2026-12-01"):
         for k in ("manifest","reports","data_snapshots"):
             (root/k).mkdir()
         today=root/"data_snapshots/2026-12-03.csv"
-        yesterday=root/"data_snapshots/2026-12-01.csv"
+        yesterday=root/"data_snapshots"/f"{baseline}.csv"
         today.write_text("股票代號,股票名稱,股數,持股權重\n2330,台積電,100,10\n")
         yesterday.write_text("股票代號,股票名稱,股數,持股權重\n2330,台積電,100,9\n")
         report=root/"reports/change_table_2026-12-03.csv"
@@ -91,8 +91,8 @@ class ReportingTests(unittest.TestCase):
                 guard.choose_date(root,"2026-12-03")
     def test_unchanged_weight_change_and_mocked_send_no_fallback(self):
         with tempfile.TemporaryDirectory() as td:
-            root=Path(td); self.fixture(root)
-            self.assertEqual(guard.check_change(root,"2026-12-03"),("2026-12-01",True))
+            root=Path(td); self.fixture(root, baseline="2026-12-02")
+            self.assertEqual(guard.check_change(root,"2026-12-03"),("2026-12-02",True))
             (root/"manifest/mail_claims").mkdir()
             (root/"manifest/mail_claims/2026-12-03").write_text("123\n")
             current=Path.cwd()
