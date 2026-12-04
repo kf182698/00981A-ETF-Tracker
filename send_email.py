@@ -191,7 +191,12 @@ def build_html(report_date: str) -> str:
         )
 
     cost_basis_html = f'<div class="sec">💰 {COST_NOTICE}</div>'
-    unchanged_html = "<div>當日持股無異動，權重變化仍列於下表。</div>" if unchanged else ""
+    from datetime import date
+    gap = (date.fromisoformat(report_date) - date.fromisoformat(prev_date)).days > 1
+    period_note = ("<div>比較區間跨日；僅反映兩份快照之間的淨變化，無法判定各日異動。</div>"
+                   if gap else "")
+    unchanged_text = ("較基期股數無淨變化" if gap else "當日持股無異動")
+    unchanged_html = f"<div>{unchanged_text}，權重變化仍列於下表。</div>" if unchanged else ""
 
     html = f"""
     <html><head>{style}</head><body>
@@ -203,23 +208,24 @@ def build_html(report_date: str) -> str:
       <div class="sec">📌 較基期新增持股</div>
       <div>{first_buys_str}</div>
 
-      <div class="sec">📌 大量減持近出清</div>
+      <div class="sec">📌 較基期大幅減持至接近出清</div>
       <div>{heavy_trim_str}</div>
 
       <div class="sec">📌 較基期移除持股</div>
       <div>{trimmed_positions_str}</div>
 
+      {period_note}
       {unchanged_html}
       {cost_basis_html}
 
-      <div class="sec">📊 每日持股變化追蹤表（與基期比較，非必然為單日交易量）</div>
+      <div class="sec">📊 持股變化追蹤表（與基期比較，非必然為單日交易量）</div>
       <table>
         <thead>
           <tr>
             <th>股票代號</th><th>股票名稱</th><th>收盤價</th>
             <th>{col_today_sh}</th><th>{col_today_w}</th>
             <th>{col_yestd_sh}</th><th>{col_yestd_w}</th>
-            <th>買賣超股數</th><th>權重 Δ%</th>
+            <th>股數變化（較基期）</th><th>權重 Δ%</th>
           </tr>
         </thead>
         <tbody>
