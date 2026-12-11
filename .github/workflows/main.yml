@@ -1,7 +1,5 @@
 name: Reports & Email (00981A)
 on:
-  schedule:
-    - cron: "15 12 * * *"
   workflow_dispatch:
 concurrency:
   group: '00981a-publication-${{ github.ref }}'
@@ -10,12 +8,15 @@ permissions:
   contents: write
 jobs:
   reports:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
       TZ: Asia/Taipei
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
       - uses: actions/setup-python@v5
         with:
           python-version: "3.10"

@@ -2,7 +2,7 @@ name: Daily Fetch
 on:
   workflow_dispatch:
   schedule:
-    - cron: "10 9 * * 1-5"
+    - cron: "15 12 * * 1-5"
 concurrency:
   group: '00981a-publication-${{ github.ref }}'
   cancel-in-progress: false
@@ -13,6 +13,7 @@ jobs:
       contents: write
     env:
       TZ: Asia/Taipei
+      ARCHIVE_PREVIOUS: "1"
       HOLDINGS_XLSX_URL: ${{ vars.HOLDINGS_XLSX_URL }}
     steps:
       - uses: actions/checkout@v4
@@ -24,6 +25,13 @@ jobs:
           python -m playwright install --with-deps chromium
       - id: fetch
         run: python safe_fetch.py
+      - name: Preserve a verified late XLSX without publishing
+        if: steps.fetch.outputs.ready == 'false' && hashFiles('recovery_raw/*.xlsx') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: issuer-xlsx-recovery-${{ github.run_id }}-${{ github.run_attempt }}
+          path: recovery_raw/*.xlsx
+          if-no-files-found: error
       - if: steps.fetch.outputs.ready == 'true'
         run: |
           echo "REPORT_DATE=$(cat manifest/effective_date.txt)" >> "$GITHUB_ENV"
@@ -45,3 +53,29 @@ jobs:
             git commit -m "Verified ETF snapshot: $REPORT_DATE"
             git push
           fi
+      - name: Check for a verified fresh, unclaimed snapshot
+        id: date
+        if: github.event_name == 'schedule' && github.ref == 'refs/heads/main' && steps.fetch.outputs.ready == 'true'
+        run: |
+          day="$(python report_guard.py select)"
+          echo "date=$day" >> "$GITHUB_OUTPUT"
+          echo "REPORT_DATE=$day" >> "$GITHUB_ENV"
+      - name: Validate report, then reserve the date before sending
+        if: steps.date.outputs.date != ''
+        run: |
+          python report_guard.py validate
+          mkdir -p manifest/mail_claims
+          printf '%s\n' "$GITHUB_RUN_ID" > "manifest/mail_claims/$REPORT_DATE"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "manifest/mail_claims/$REPORT_DATE"
+          git commit -m "Reserve one report delivery: $REPORT_DATE"
+          git push
+      - name: Send once (manual reconciliation if provider result is uncertain)
+        if: steps.date.outputs.date != ''
+        env:
+          EMAIL_USERNAME: ${{ secrets.EMAIL_USERNAME }}
+          EMAIL_PASSWORD: ${{ secrets.EMAIL_PASSWORD }}
+          EMAIL_TO: ${{ secrets.EMAIL_TO }}
+          SENDGRID_API_KEY: ${{ secrets.SENDGRID_API_KEY }}
+        run: python send_email.py

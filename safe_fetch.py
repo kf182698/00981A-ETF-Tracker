@@ -5,7 +5,7 @@ import json
 import os
 import re
 import tempfile
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -134,7 +134,23 @@ def xlsx_url(url):
         raise ValueError("XLSX 網址必須為官方 HTTPS 網址")
     return url
 
-def run(root, expected):
+def capture_recovery(root, expected, page_day, content, page_positions=None):
+    """Keep old source bytes isolated; never advance manifests or create a report."""
+    requested = date.fromisoformat(expected)
+    if requested.isoformat() != expected or page_day != expected:
+        raise ValueError("補檔要求日期、官網日期不符")
+    positions = parse_official(content, expected)
+    if page_positions is not None and positions != page_positions:
+        raise ValueError("官網頁面與 XLSX 逐檔資料不符")
+    path = root / "recovery_raw" / f"{expected}.xlsx"
+    same_or_create(path, lambda tmp: tmp.write_bytes(content))
+    print(f"[archived] {expected}: {len(positions)} 檔, SHA-256={fingerprint(path)}")
+    return path
+
+
+def run(root, expected, *, archive_previous=False):
+    previous = date.fromisoformat(expected) - timedelta(days=1)
+    recovered_day = None
     from playwright.sync_api import sync_playwright
     with sync_playwright() as pw:
         browser=pw.chromium.launch()
@@ -146,8 +162,21 @@ def run(root, expected):
             section.get_by_role("button",name="匯出XLSX檔",exact=True).wait_for(timeout=30000)
             day=extract_date(section.inner_text())
             if day!=expected:
-                print(f"[skip] 官方資料日 {day}，不是 {expected}")
-                return False
+                if archive_previous and day == previous.isoformat() and previous.weekday() < 5:
+                    recovered_day = day
+                else:
+                    print(f"[skip] 官方資料日 {day}，不是 {expected}")
+                    return False
+            table = section.locator("table").filter(has_text="股票代號")
+            raw_rows = table.locator("tr").evaluate_all(
+                "(rows) => rows.map(r => Array.from(r.cells).map(c => c.innerText.trim()))")
+            header = ["股票代號", "股票名稱", "股數", "持股權重"]
+            if raw_rows.count(header) != 1:
+                raise ValueError("官網持股欄位不符")
+            page_positions = validate_positions([
+                (code, name, shares, weight.rstrip("%"))
+                for code, name, shares, weight in raw_rows[raw_rows.index(header)+1:]
+            ])
             override=os.environ.get("HOLDINGS_XLSX_URL")
             if override:
                 response=context.request.get(xlsx_url(override),headers={"Referer":INFO},max_redirects=0,timeout=30000)
@@ -161,7 +190,16 @@ def run(root, expected):
                 # A client-side Blob is permitted only when it originates on the same official host.
                 xlsx_url(download.url.removeprefix("blob:"))
                 content=download.path().read_bytes()
+            if recovered_day:
+                capture_recovery(root, recovered_day, day, content, page_positions)
+                return False
             values=parse_official(content,day)
+            if values != page_positions:
+                raise ValueError("官網頁面與 XLSX 逐檔資料不符")
+            # A download begun just before midnight must not publish after rollover.
+            if archive_previous and day != today_taipei():
+                capture_recovery(root, day, day, content, page_positions)
+                return False
             publish(root,day,values,content)
             return True
         finally:
@@ -171,7 +209,7 @@ if __name__=="__main__":
     expected=os.environ.get("REPORT_DATE") or today_taipei()
     if expected!=today_taipei():
         raise SystemExit("定期流程只處理台北當日資料")
-    ready=run(Path("."),expected)
+    ready=run(Path("."),expected,archive_previous=os.environ.get("ARCHIVE_PREVIOUS")=="1")
     if os.environ.get("GITHUB_OUTPUT"):
         with open(os.environ["GITHUB_OUTPUT"],"a") as f:
             f.write(f"ready={str(ready).lower()}\n")
