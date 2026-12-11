@@ -51,7 +51,7 @@ jobs:
           if [ -f "prices/$REPORT_DATE.csv" ]; then git add "prices/$REPORT_DATE.csv"; fi
           if ! git diff --cached --quiet; then
             git commit -m "Verified ETF snapshot: $REPORT_DATE"
-            git push
+            bash scripts/push_00981a_publication.sh "$GITHUB_REF"
           fi
       - name: Check for a verified fresh, unclaimed snapshot
         id: date
@@ -70,7 +70,7 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add "manifest/mail_claims/$REPORT_DATE"
           git commit -m "Reserve one report delivery: $REPORT_DATE"
-          git push
+          bash scripts/push_00981a_publication.sh "$GITHUB_REF"
       - name: Send once (manual reconciliation if provider result is uncertain)
         if: steps.date.outputs.date != ''
         env:
