@@ -56,6 +56,56 @@ class PublicationPushTests(unittest.TestCase):
                 self.assertEqual(self.remote_file(path), path)
                 self.assertEqual(self.remote_file('data/2026-12-11_with_price.csv'), path)
 
+    def inject_push(self, commands):
+        import shutil
+        import shlex
+        git_path = shutil.which('git', path=self.env['PATH'])
+        assert git_path is not None
+        real = shlex.quote(git_path)
+        bin_dir = self.root / 'bin'
+        bin_dir.mkdir()
+        wrapper = bin_dir / 'git'
+        counter = self.root / 'push-count'
+        counter.write_text('0')
+        wrapper.write_text(f'''#!/usr/bin/env bash
+if [[ $1 == push ]]; then
+  n=$(<"$PUSH_COUNT")
+  n=$((n+1))
+  printf '%s' "$n" > "$PUSH_COUNT"
+  {commands}
+fi
+exec {real} "$@"
+''')
+        wrapper.chmod(0o700)
+        self.env.update(PATH=f"{bin_dir}:{self.env['PATH']}", PUSH_COUNT=str(counter),
+                        REAL_GIT=git_path, OTHER=str(self.other))
+        return counter
+
+    def test_push_landed_but_response_failed_stops(self):
+        path = 'manifest/mail_claims/2026-12-11'
+        self.commit(self.daily, path, 'run-one')
+        counter = self.inject_push('"$REAL_GIT" "$@" && exit 1; exit 2')
+        result = self.run_command(self.daily, 'bash', str(SCRIPT), REF, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('may have succeeded', result.stderr)
+        self.assertEqual(counter.read_text(), '1')
+        self.assertEqual(self.remote_file(path), 'run-one')
+
+    def test_second_race_stops_after_one_retry(self):
+        path = 'manifest/mail_claims/2026-12-11'
+        price = 'data/day_with_price.csv'
+        self.commit(self.daily, path, 'run-one')
+        self.commit(self.other, price, 'initial-price')
+        self.git(self.other, 'push')
+        self.commit(self.other, price, 'later-price')
+        counter = self.inject_push('if [[ $n == 2 ]]; then "$REAL_GIT" -C "$OTHER" push || exit 3; fi')
+        result = self.run_command(self.daily, 'bash', str(SCRIPT), REF, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(counter.read_text(), '2')
+        self.assertEqual(self.remote_file(price), 'later-price')
+        absent = self.run_command(self.remote, 'git', 'cat-file', '-e', f'main:{path}', check=False)
+        self.assertNotEqual(absent.returncode, 0)
+
     def test_competing_claim_stops_without_overwriting(self):
         path = 'manifest/mail_claims/2026-12-11'
         self.commit(self.daily, path, 'run-one')

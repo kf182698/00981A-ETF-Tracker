@@ -110,7 +110,16 @@ def main():
     day=os.environ.get("REPORT_DATE") or today_taipei()
     if cmd=="select":
         # Manual dispatch follows the same freshness rule; no historical mail.
-        print(day if day==today_taipei() and choose_date(root,day) else "")
+        if day!=today_taipei():
+            print("[no_send] not_today", file=sys.stderr)
+        elif choose_date(root,day):
+            print(day)
+            return
+        elif (root/"manifest"/"mail_claims"/day).is_file():
+            print("[no_send] date_already_reserved (not proof of delivery)", file=sys.stderr)
+        else:
+            print("[no_send] no_verified_snapshot_today", file=sys.stderr)
+        print("")
     elif cmd=="validate":
         print(check_change(root,day))
     else:

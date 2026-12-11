@@ -119,6 +119,31 @@ class RolloutTests(unittest.TestCase):
         self.assertIn("當日持股無異動",self.send_with_smtp.call_args.args[0])
         self.send_with_sendgrid.assert_not_called()
 
+    def test_delayed_same_day_fetch_still_sends_once(self):
+        from test_daily_recovery import workbook
+        self.marker(PRIOR, self.snapshot(PRIOR, 100, 9))
+        self.assertFalse(self.workflow(99))
+        raw = workbook('115/12/03')
+        safe_fetch.publish(self.root, TODAY, safe_fetch.parse_official(raw, TODAY), raw)
+        with patch.object(build_change_table, 'OUT_DIR', self.root / 'reports'):
+            build_change_table.main()
+        self.assertTrue(self.workflow(100))
+        self.assertFalse(self.workflow(100))
+        self.assertFalse(self.workflow(101))
+        self.send_with_smtp.assert_called_once()
+        self.send_with_sendgrid.assert_not_called()
+
+    def test_previous_day_archive_never_calls_mail_transport(self):
+        from test_daily_recovery import workbook
+        self.marker(PRIOR, self.snapshot(PRIOR, 100, 9))
+        raw = workbook('115/12/02')
+        path = safe_fetch.capture_recovery(self.root, PRIOR, PRIOR, raw)
+        self.assertEqual(path.read_bytes(), raw)
+        self.assertFalse(self.workflow(100))
+        self.send_with_smtp.assert_not_called()
+        self.send_with_sendgrid.assert_not_called()
+        self.assertFalse((self.root / 'manifest/mail_claims').exists())
+
     def test_timeout_claim_remains_and_no_resend(self):
         self.fixture(prior=PRIOR)
         self.send_with_smtp.side_effect=TimeoutError("mock ambiguous result")

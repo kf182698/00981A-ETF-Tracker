@@ -25,6 +25,16 @@ jobs:
           python -m playwright install --with-deps chromium
       - id: fetch
         run: python safe_fetch.py
+      - name: Explain why no new snapshot or mail will be published
+        if: steps.fetch.outputs.ready == 'false'
+        env:
+          HAS_RECOVERY: ${{ hashFiles('recovery_raw/*.xlsx') != '' }}
+        run: |
+          if [[ "$HAS_RECOVERY" == true ]]; then
+            echo '[no_send] verified_previous_day_archive_only'
+          else
+            echo '[no_send] no_verified_snapshot_today'
+          fi
       - name: Preserve a verified late XLSX without publishing
         if: steps.fetch.outputs.ready == 'false' && hashFiles('recovery_raw/*.xlsx') != ''
         uses: actions/upload-artifact@v4
@@ -51,7 +61,10 @@ jobs:
           if [ -f "prices/$REPORT_DATE.csv" ]; then git add "prices/$REPORT_DATE.csv"; fi
           if ! git diff --cached --quiet; then
             git commit -m "Verified ETF snapshot: $REPORT_DATE"
-            bash scripts/push_00981a_publication.sh "$GITHUB_REF"
+            if ! bash scripts/push_00981a_publication.sh "$GITHUB_REF"; then
+              echo '[no_send] snapshot_push_failed_or_unconfirmed' >&2
+              exit 1
+            fi
           fi
       - name: Check for a verified fresh, unclaimed snapshot
         id: date
@@ -61,6 +74,7 @@ jobs:
           echo "date=$day" >> "$GITHUB_OUTPUT"
           echo "REPORT_DATE=$day" >> "$GITHUB_ENV"
       - name: Validate report, then reserve the date before sending
+        id: reserve
         if: steps.date.outputs.date != ''
         run: |
           python report_guard.py validate
@@ -70,12 +84,21 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add "manifest/mail_claims/$REPORT_DATE"
           git commit -m "Reserve one report delivery: $REPORT_DATE"
-          bash scripts/push_00981a_publication.sh "$GITHUB_REF"
+          if ! bash scripts/push_00981a_publication.sh "$GITHUB_REF"; then
+            echo '[no_send] reservation_push_failed_or_unconfirmed; reconcile before any replay' >&2
+            exit 1
+          fi
       - name: Send once (manual reconciliation if provider result is uncertain)
-        if: steps.date.outputs.date != ''
+        if: steps.reserve.outcome == 'success'
         env:
           EMAIL_USERNAME: ${{ secrets.EMAIL_USERNAME }}
           EMAIL_PASSWORD: ${{ secrets.EMAIL_PASSWORD }}
           EMAIL_TO: ${{ secrets.EMAIL_TO }}
           SENDGRID_API_KEY: ${{ secrets.SENDGRID_API_KEY }}
-        run: python send_email.py
+        run: |
+          if python send_email.py >/dev/null 2>&1; then
+            echo '[mail] provider_call_completed; inbox delivery not verified'
+          else
+            echo '[mail] send_not_confirmed; do not retry automatically' >&2
+            exit 1
+          fi
